@@ -1,0 +1,100 @@
+import { Link, useRouterState } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarRail,
+  useSidebar,
+} from "@/components/ui/sidebar";
+import { assetUrl } from "@/lib/desktop-bridge";
+import { type AppRole, visibleNav } from "@/lib/navigation";
+import { APP_NAME } from "@/lib/seo";
+import { getStoreProfileSettings } from "@/lib/store-profile";
+
+export function AppSidebar({ roles }: { roles: AppRole[] }) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { isMobile, setOpenMobile } = useSidebar();
+  const groups = visibleNav(roles);
+  const [storeName, setStoreName] = useState(() => getStoreProfileSettings().storeName);
+
+  useEffect(() => {
+    const onUpdate = () => setStoreName(getStoreProfileSettings().storeName);
+    window.addEventListener("liv:store-profile-updated", onUpdate);
+    return () => window.removeEventListener("liv:store-profile-updated", onUpdate);
+  }, []);
+
+  return (
+    <Sidebar side="right" collapsible="icon" className="border-sidebar-border">
+      <SidebarHeader className="h-header justify-center border-b border-sidebar-border px-3">
+        <Link to="/dashboard" className="flex items-center gap-2.5 overflow-hidden">
+          <img
+            src={assetUrl("livcashier-icon.png")}
+            alt={APP_NAME}
+            className="size-10 shrink-0 rounded-xl object-contain"
+          />
+          <span className="flex min-w-0 flex-col leading-tight group-data-[collapsible=icon]:hidden">
+            <span dir="ltr" className="truncate text-start text-heading">
+              {APP_NAME}
+            </span>
+            <span className="truncate text-[0.6875rem] text-muted-foreground">
+              {storeName && storeName !== APP_NAME ? storeName : "إدارة المتجر ونقطة البيع"}
+            </span>
+          </span>
+        </Link>
+      </SidebarHeader>
+
+      <SidebarContent className="scrollbar-thin gap-0 py-2">
+        {groups.map((group) => (
+          <SidebarGroup key={group.label} className="py-1.5">
+            <SidebarGroupLabel className="text-overline text-muted-foreground/80">
+              {group.label}
+            </SidebarGroupLabel>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {group.items.map((item) => {
+                  const active = pathname === item.to || pathname.startsWith(`${item.to}/`);
+                  return (
+                    <SidebarMenuItem key={item.to}>
+                      <SidebarMenuButton asChild isActive={active} tooltip={item.label}>
+                        <Link
+                          to={item.to}
+                          onClick={() => isMobile && setOpenMobile(false)}
+                          className="relative data-[active=true]:before:absolute data-[active=true]:before:inset-y-2 data-[active=true]:before:start-0 data-[active=true]:before:w-[3px] data-[active=true]:before:rounded-full data-[active=true]:before:bg-primary group-data-[collapsible=icon]:before:hidden"
+                        >
+                          <item.icon aria-hidden />
+                          <span className="group-data-[collapsible=icon]:hidden">{item.label}</span>
+                          {item.shortcut && (
+                            <kbd className="ms-auto rounded border border-sidebar-border px-1 font-sans text-[0.625rem] font-semibold text-muted-foreground group-data-[collapsible=icon]:hidden">
+                              {item.shortcut}
+                            </kbd>
+                          )}
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        ))}
+      </SidebarContent>
+
+      <SidebarFooter className="border-t border-sidebar-border p-3 group-data-[collapsible=icon]:hidden">
+        <p className="text-[0.6875rem] text-muted-foreground">
+          اختصارات: <kbd className="font-sans font-semibold">Ctrl K</kbd> للبحث،{" "}
+          <kbd className="font-sans font-semibold">Ctrl B</kbd> لطي القائمة
+        </p>
+      </SidebarFooter>
+      <SidebarRail />
+    </Sidebar>
+  );
+}

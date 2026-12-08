@@ -1,0 +1,104 @@
+{
+  "source": "code-archive",
+  "source_name": "seamless-project-migration-4da29449-main",
+  "capabilities": [
+    {
+      "capability": "application code and screens",
+      "source": "TanStack Start Arabic RTL retail/POS suite: landing, sign-in, password reset, 14 protected staff pages (POS with shifts, held sales, receipts)",
+      "outcome": "migrate as supplied",
+      "status": "verified",
+      "next_action": "landing, sign-in, reset and all 14 protected pages load signed-in with no errors; coming-soon screens kept as in source"
+    },
+    {
+      "capability": "schema",
+      "source": "Drizzle SQL migrations 0000-0007: roles, profiles, catalog, inventory, store settings, customers, shifts, sales, held sales, RPCs",
+      "outcome": "migrate to Lovable Cloud",
+      "status": "verified",
+      "next_action": "migrations 0000-0007 applied as one Cloud migration (final complete_sale version); single store_settings row seeded at 10%; types identical to source"
+    },
+    {
+      "capability": "application records",
+      "source": "No record export attached",
+      "outcome": "migrate when exported",
+      "status": "pending",
+      "next_action": "request CSV/JSON exports after preview"
+    },
+    {
+      "capability": "auth identities",
+      "source": "Cloud Auth users in source project; no user export attached",
+      "outcome": "migrate with original-ID mapping and first-login email verification/password setup",
+      "status": "pending",
+      "next_action": "request user export after preview"
+    },
+    {
+      "capability": "authorization",
+      "source": "admin/manager/cashier roles, RLS, role-filtered navigation",
+      "outcome": "migrate",
+      "status": "verified",
+      "next_action": "first signup became admin; admin product/category/stock/settings writes, cashier-limit and stock checks in complete_sale, anon reads return nothing"
+    },
+    {
+      "capability": "uploaded file bytes",
+      "source": "No storage usage found",
+      "outcome": "none present",
+      "status": "verified",
+      "next_action": "none"
+    },
+    {
+      "capability": "external providers",
+      "source": "Email/password, Google, Lovable sign-in via managed Cloud Auth",
+      "outcome": "recreate same sign-in methods",
+      "status": "migrated",
+      "next_action": "email/password, Google and Lovable sign-in enabled; live Google/Lovable sign-in not tried with a real account"
+    },
+    {
+      "capability": "public endpoints",
+      "source": "No public API routes",
+      "outcome": "none present",
+      "status": "verified",
+      "next_action": "none"
+    },
+    {
+      "capability": "auth callbacks",
+      "source": "/auth and /reset-password",
+      "outcome": "preserve paths",
+      "status": "migrated",
+      "next_action": "/auth and /reset-password preserved; confirmation and reset emails not tested with a real inbox"
+    },
+    {
+      "capability": "webhooks",
+      "source": "None found",
+      "outcome": "none present",
+      "status": "verified",
+      "next_action": "none"
+    },
+    {
+      "capability": "schedules",
+      "source": "None found",
+      "outcome": "none present",
+      "status": "verified",
+      "next_action": "none"
+    },
+    {
+      "capability": "secrets",
+      "source": "LOVABLE_DB_MIGRATION_URL used only by source Drizzle tooling; .env excluded",
+      "outcome": "not carried over",
+      "status": "verified",
+      "next_action": "none"
+    },
+    {
+      "capability": "cutover",
+      "source": "No cutover instruction",
+      "outcome": "build target preview without touching source",
+      "status": "pending",
+      "next_action": "wait for data import and cutover direction"
+    },
+    {
+      "capability": "verification",
+      "source": "Routes, role paths, unit tests",
+      "outcome": "verify migrated preview",
+      "status": "verified",
+      "next_action": "30 unit tests pass, build OK; open shift, sale (45.00 after discount), stock 10->8, held sale, close shift (expected 145.00) checked and test rows removed; imported-user checks wait for exports"
+    }
+  ]
+}

@@ -1,0 +1,1561 @@
+import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
+import {
+  BadgePercent,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Coins,
+  Copy,
+  CreditCard,
+  Layers,
+  LockKeyhole,
+  Minus,
+  Package,
+  PackageSearch,
+  PauseCircle,
+  Plus,
+  PlusCircle,
+  Printer,
+  RotateCcw,
+  Scale,
+  ShoppingCart,
+  Sparkles,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+
+import { useLivAi, useRegisterAiContext } from "@/components/ai/liv-ai-context";
+import { livEntityProps } from "@/lib/ai/lens";
+import { ConfirmDialog } from "@/components/app/confirm-dialog";
+import { EmptyState } from "@/components/app/empty-state";
+import { Field } from "@/components/app/field";
+import { Money } from "@/components/app/money";
+import { PageHeader } from "@/components/app/page-header";
+import { ADD_TO_POS_CART_EVENT } from "@/components/layout/command-palette";
+import { CashDrawerDialog } from "@/components/pos/cash-drawer-dialog";
+import {
+  CheckoutDialog,
+  CloseShiftDialog,
+  DiscountDialog,
+  HeldSalesDialog,
+  HoldSaleDialog,
+  QuickItemDialog,
+} from "@/components/pos/dialogs";
+import { PrintableReceipt, Receipt, type ReceiptData } from "@/components/pos/receipt";
+import { StockResolutionDialog } from "@/components/pos/stock-resolution-dialog";
+import { WeightScaleDialog } from "@/components/pos/weight-scale-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { useSidebar } from "@/components/ui/sidebar";
+import { currentStaffQuery } from "@/hooks/use-current-staff";
+import { categoriesQuery, errorMessage, productsQuery, type Product } from "@/lib/catalog";
+import { formatDateTime, formatNumber } from "@/lib/format";
+import {
+  addToCart,
+  cartCount,
+  cartSubtotal,
+  discountAmount,
+  findByBarcode,
+  isWeightUnit,
+  lineTotal,
+  PAYMENT_LABELS,
+  reconcileCart,
+  round2,
+  setLineQuantity,
+  type CartLine,
+  type DiscountInput,
+} from "@/lib/pos";
+import {
+  formatInvoiceShareText,
+  shareInvoiceExternal,
+  shareInvoiceViaWhatsApp,
+} from "@/lib/invoice-share";
+import {
+  completeSale,
+  customersQuery,
+  heldSalesQuery,
+  holdSale,
+  openShift,
+  openShiftQuery,
+  shiftSalesQuery,
+  storeSettingsQuery,
+  type Shift,
+} from "@/lib/pos-data";
+import {
+  deductDisplayStockAfterSale,
+  getProductStockSplit,
+  STOCK_LOCATIONS_EVENT,
+  validateCartStockLocations,
+} from "@/lib/stock-locations";
+import { getEffectiveProductPrice, recordProductDiscountSale } from "@/lib/product-discounts";
+import { resolveProductIcon } from "@/lib/product-icons";
+import { pageMeta } from "@/lib/seo";
+import { getStoreProfileSettings } from "@/lib/store-profile";
+import { cn } from "@/lib/utils";
+
+export const Route = createFileRoute("/_authenticated/pos")({
+  head: () => ({
+    meta: pageMeta("نقطة البيع", "شاشة البيع السريع للكاشير مع البحث والباركود وسلة المشتريات."),
+  }),
+  loader: ({ context }) =>
+    Promise.all([
+      context.queryClient.ensureQueryData(productsQuery),
+      context.queryClient.ensureQueryData(categoriesQuery),
+      context.queryClient.ensureQueryData(currentStaffQuery),
+      context.queryClient.ensureQueryData(openShiftQuery),
+      context.queryClient.ensureQueryData(storeSettingsQuery),
+      context.queryClient.ensureQueryData(customersQuery),
+    ]),
+  component: PosPage,
+  errorComponent: ({ error }) => <ErrorBox error={error} />,
+});
+
+function ErrorBox({ error }: { error: unknown }) {
+  const router = useRouter();
+  return (
+    <div role="alert" className="p-6">
+      <p className="mb-3 text-destructive">{errorMessage(error)}</p>
+      <Button variant="secondary" onClick={() => router.invalidate()}>
+        إعادة المحاولة
+      </Button>
+    </div>
+  );
+}
+
+const qty = (n: number) => formatNumber(n, Number.isInteger(n) ? 0 : 2);
+
+function PosPage() {
+  const { data: shift } = useSuspenseQuery(openShiftQuery);
+  return shift ? <Register shift={shift} /> : <OpenShift />;
+}
+
+/* ---------------------------------------------------------------- Open shift */
+
+const QUICK_OPENING_AMOUNTS = [0, 50, 100, 200, 500, 1000];
+
+function OpenShift() {
+  const qc = useQueryClient();
+  const [cash, setCash] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const open = useMutation({
+    mutationFn: () => {
+      const val = Number(cash);
+      return openShift(val);
+    },
+    onSuccess: () => {
+      toast.success("تم فتح الوردية بنجاح");
+      void qc.invalidateQueries({ queryKey: ["pos-shift"] });
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cash.trim() === "") {
+      setError("يرجى كتابة رصيد بداية الوردية (العهدة النقدية في الدرج) قبل المتابعة");
+      return;
+    }
+    const val = Number(cash);
+    if (isNaN(val) || val < 0) {
+      setError("يرجى إدخال مبلغ صحيح (0 أو أكبر)");
+      return;
+    }
+    setError(null);
+    open.mutate();
+  };
+
+  return (
+    <div className="page-container">
+      <PageHeader title="نقطة البيع" description="افتح وردية للبدء في البيع وتسجيل الفواتير." />
+      <Card className="mx-auto max-w-md p-6">
+        <div className="mb-5 flex items-center gap-3">
+          <span className="flex size-12 items-center justify-center rounded-xl bg-primary-soft text-primary">
+            <LockKeyhole className="size-6" aria-hidden />
+          </span>
+          <div>
+            <h2 className="text-heading">فتح وردية جديدة</h2>
+            <p className="text-caption text-muted-foreground">
+              أدخل النقدية الافتتاحية الموجودة في الدرج.
+            </p>
+          </div>
+        </div>
+        <form className="grid gap-4" onSubmit={handleSubmit}>
+          <Field label="رصيد بداية الوردية (العهدة النقدية)" required>
+            <Input
+              type="number"
+              min="0"
+              step="0.01"
+              inputSize="lg"
+              placeholder="0.00"
+              value={cash}
+              onChange={(e) => {
+                setCash(e.target.value);
+                if (error) setError(null);
+              }}
+              autoFocus
+              required
+            />
+          </Field>
+
+          {/* Quick amount suggestion chips */}
+          <div className="space-y-1.5">
+            <span className="text-xs text-muted-foreground font-medium block">مبالغ سريعة:</span>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_OPENING_AMOUNTS.map((amt) => (
+                <button
+                  type="button"
+                  key={amt}
+                  onClick={() => {
+                    setCash(String(amt));
+                    setError(null);
+                  }}
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    cash === String(amt)
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-surface-subtle hover:bg-surface text-foreground"
+                  }`}
+                >
+                  {amt === 0 ? "0 (بدون عهدة)" : `${amt} ج.م`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {error && (
+            <p
+              role="alert"
+              className="rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-xs font-medium text-destructive"
+            >
+              {error}
+            </p>
+          )}
+
+          <Button type="submit" size="lg" block loading={open.isPending}>
+            فتح الوردية
+          </Button>
+        </form>
+      </Card>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- Register */
+
+function Register({ shift }: { shift: Shift }) {
+  const qc = useQueryClient();
+  const { data: products } = useSuspenseQuery(productsQuery);
+  const productIconMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof resolveProductIcon>>();
+    for (const p of products) {
+      map.set(p.id, resolveProductIcon(p.name, p.id));
+    }
+    return map;
+  }, [products]);
+  const { data: categories } = useSuspenseQuery(categoriesQuery);
+  const { data: staff } = useSuspenseQuery(currentStaffQuery);
+  const { data: settings } = useSuspenseQuery(storeSettingsQuery);
+  const { data: customers } = useSuspenseQuery(customersQuery);
+  const { data: sales = [] } = useQuery(shiftSalesQuery(shift.id));
+  const { data: heldSales = [] } = useQuery(heldSalesQuery);
+  const roles = staff?.roles ?? [];
+  const cartKey = `liv-pos-cart:${staff?.id ?? "anon"}`;
+
+  const { state: sidebarState, toggleSidebar } = useSidebar();
+  const isSidebarCollapsed = sidebarState === "collapsed";
+
+  const [shiftBarExpanded, setShiftBarExpanded] = useState(false);
+  const [drawerDetailsOpen, setDrawerDetailsOpen] = useState(false);
+  const [category, setCategory] = useState("all");
+  const [lines, setLines] = useState<CartLine[]>([]);
+  const [discount, setDiscount] = useState<DiscountInput | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+  const [dialog, setDialog] = useState<
+    | null
+    | "checkout"
+    | "discount"
+    | "close"
+    | "clear"
+    | "hold"
+    | "held"
+    | "quick-item"
+    | "stock-resolution"
+  >(null);
+  const [, setStockTick] = useState(0);
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [scaleProduct, setScaleProduct] = useState<Product | null>(null);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+
+  const playScanBeep = () => {
+    try {
+      if (getStoreProfileSettings().barcodeSound === false) return;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") void ctx.resume();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 1100;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.08);
+    } catch {
+      // ignore audio context restrictions
+    }
+  };
+
+  const effectiveProducts = useMemo(
+    () =>
+      products.map((p) => {
+        const eff = getEffectiveProductPrice(p);
+        return eff.hasDiscount
+          ? { ...p, price: eff.effectivePrice, originalPrice: eff.originalPrice }
+          : { ...p, originalPrice: undefined };
+      }),
+    [products],
+  );
+
+  useEffect(() => {
+    const onStockUpdate = () => setStockTick((t) => t + 1);
+    window.addEventListener(STOCK_LOCATIONS_EVENT, onStockUpdate);
+    return () => window.removeEventListener(STOCK_LOCATIONS_EVENT, onStockUpdate);
+  }, []);
+
+  useEffect(() => {
+    if (!heldSales.length) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [heldSales.length]);
+
+  // Saved cart survives refreshes and accidental navigation.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(cartKey);
+      if (raw) {
+        const saved = JSON.parse(raw) as { lines?: CartLine[]; discount?: DiscountInput | null };
+        setLines(reconcileCart(saved.lines ?? [], effectiveProducts, { allowBackorder: true }));
+        setDiscount(saved.discount ?? null);
+      }
+    } catch {
+      /* ignore a corrupt saved cart */
+    }
+    setHydrated(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartKey]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    window.localStorage.setItem(cartKey, JSON.stringify({ lines, discount }));
+  }, [hydrated, cartKey, lines, discount]);
+
+  // Keep prices and stock current after edits or sales.
+  useEffect(() => {
+    if (hydrated) setLines((l) => reconcileCart(l, effectiveProducts, { allowBackorder: true }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveProducts]);
+
+  const categoryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) {
+      map.set(c.id, c.name);
+    }
+    return map;
+  }, [categories]);
+
+  const activeProducts = useMemo(() => products.filter((p) => p.is_active), [products]);
+  const hasManyProducts = activeProducts.length > 15;
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: activeProducts.length };
+    for (const p of activeProducts) {
+      if (p.category_id) {
+        counts[p.category_id] = (counts[p.category_id] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [activeProducts]);
+
+  const subtotal = cartSubtotal(lines);
+  const discountValue = discountAmount(subtotal, discount);
+  const total = round2(subtotal - discountValue);
+  const shiftTotal = round2(sales.reduce((a, s) => a + s.total, 0));
+  const { registerPosHandlers } = useLivAi();
+
+  useEffect(() => {
+    registerPosHandlers({
+      addToCart: (productId, quantity) => {
+        const product = effectiveProducts.find((p) => p.id === productId);
+        if (!product || !product.is_active || product.stock < quantity) return false;
+        const preview = addToCart(lines, product, quantity);
+        if (!preview.ok) return false;
+        setLines((prev) => {
+          const r = addToCart(prev, product, quantity);
+          return r.ok ? r.lines : prev;
+        });
+        return true;
+      },
+      updateCartQuantity: (productId, quantity) => {
+        const target = lines.find((l) => l.productId === productId);
+        if (!target || quantity <= 0 || quantity > target.stock) return false;
+        setLines((prev) => prev.map((l) => (l.productId === productId ? { ...l, quantity } : l)));
+        return true;
+      },
+      removeCartItem: (productId) => {
+        if (!lines.some((l) => l.productId === productId)) return false;
+        setLines((prev) => prev.filter((l) => l.productId !== productId));
+        return true;
+      },
+    });
+    return () => registerPosHandlers(null);
+  }, [effectiveProducts, lines, registerPosHandlers]);
+
+  useRegisterAiContext({
+    module: "pos",
+    pageTitle: "نقطة البيع",
+    activeInvoice: {
+      shiftId: shift.id,
+      itemCount: lines.length,
+      lines: lines.map((l) => ({
+        productId: l.productId,
+        name: l.name,
+        unit: l.unit,
+        price: l.price,
+        quantity: l.quantity,
+      })),
+      subtotal,
+      discount,
+      discountValue,
+      total,
+    },
+    filters: { category },
+  });
+
+  const displayedProducts = useMemo(() => {
+    if (hasManyProducts && category === "all") {
+      // Show top-selling suggestions instead of an empty screen
+      return [...activeProducts]
+        .filter((p) => p.stock > 0)
+        .sort((a, b) => b.price - b.cost - (a.price - a.cost))
+        .slice(0, 8);
+    }
+    const base =
+      category === "all"
+        ? activeProducts
+        : activeProducts.filter((p) => p.category_id === category);
+    return base.slice(0, 100);
+  }, [activeProducts, category, hasManyProducts]);
+
+  const add = useCallback(
+    (p: Product) => {
+      if (isWeightUnit(p.unit)) {
+        if (!p.is_active) {
+          toast.error(`"${p.name}" موقوف عن البيع`);
+          return;
+        }
+        setScaleProduct(p);
+        return;
+      }
+      const eff = getEffectiveProductPrice(p);
+      const split = getProductStockSplit(p);
+      const r = addToCart(
+        lines,
+        {
+          ...p,
+          price: eff.effectivePrice,
+          originalPrice: eff.hasDiscount ? eff.originalPrice : undefined,
+        },
+        1,
+        { allowBackorder: true },
+      );
+      if (r.ok) {
+        setLines(r.lines);
+        const newQty = r.lines.find((l) => l.productId === p.id)?.quantity ?? 1;
+        if (split.totalStock <= 0 || newQty > split.totalStock) {
+          toast.warning(
+            `"${p.name}" نافذ من العرض والمخزن — يمكنك إضافته للفاتورة ولن تُطبع أو تُتم إلا بعد التوريد أو تعليقها.`,
+          );
+        } else if (newQty > split.displayStock) {
+          toast.info(
+            `"${p.name}": المعروض (${split.displayStock}) أقل من المطلوب، ومتاح في المخزن (${split.warehouseStock}).`,
+          );
+        }
+        return;
+      }
+      toast.error(`"${p.name}" موقوف عن البيع`);
+    },
+    [lines],
+  );
+
+  // Listen to product selection from Omni-Search (Header)
+  useEffect(() => {
+    const handleAddFromOmni = (e: Event) => {
+      const ce = e as CustomEvent<{ product: Product }>;
+      if (ce.detail?.product) {
+        add(ce.detail.product);
+      }
+    };
+    window.addEventListener(ADD_TO_POS_CART_EVENT, handleAddFromOmni);
+    return () => window.removeEventListener(ADD_TO_POS_CART_EVENT, handleAddFromOmni);
+  }, [add]);
+
+  const clearCart = () => {
+    setLines([]);
+    setDiscount(null);
+  };
+
+  const handleAddQuickItem = (item: CartLine) => {
+    setLines((prev) => [...prev, item]);
+  };
+
+  const handleResumeHeldSale = (heldLines: CartLine[], heldDiscount: DiscountInput | null) => {
+    setLines(heldLines);
+    setDiscount(heldDiscount);
+  };
+
+  const updateQuantity = (
+    productId: string,
+    requestedQty: number,
+    maxStock: number,
+    name: string,
+  ) => {
+    if (
+      requestedQty > maxStock &&
+      !productId.startsWith("custom-") &&
+      !productId.startsWith("service-")
+    ) {
+      toast.info(
+        `المطلوب (${requestedQty}) يتجاوز المعروض/المتوفر (${maxStock}) من "${name}" — سيتم التحقق قبل الدفع.`,
+      );
+    }
+    setLines((c) => setLineQuantity(c, productId, requestedQty, { allowBackorder: true }));
+  };
+
+  const stockValidation = useMemo(
+    () => validateCartStockLocations(lines, effectiveProducts),
+    [lines, effectiveProducts],
+  );
+
+  const openCheckoutWithStockCheck = useCallback(() => {
+    if (!lines.length) return;
+    if (!stockValidation.ok) {
+      setDialog("stock-resolution");
+      return;
+    }
+    setDialog("checkout");
+  }, [lines.length, stockValidation.ok]);
+
+  const handleAutoHoldStockInvoice = useCallback(async () => {
+    if (!lines.length) return;
+    try {
+      await holdSale({
+        lines,
+        discount,
+        note: "تحتاج توريد (صنف نافذ / نقص عرض)",
+        shiftId: shift.id,
+        heldByName: staff?.fullName ?? "كاشير",
+      });
+      toast.success("تم تعليق الفاتورة تلقائياً في الفواتير المؤقتة لحين توريد المخزون");
+      setLines([]);
+      setDiscount(null);
+      void qc.invalidateQueries({ queryKey: ["held-sales"] });
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  }, [discount, lines, qc, shift.id, staff?.fullName]);
+
+  // Resilient Global Barcode Scanner Listener: Catches barcode scans even when focus is anywhere on the screen
+  useEffect(() => {
+    let buffer = "";
+    let lastKeyTime = Date.now();
+
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (dialog || receipt) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.getAttribute("contenteditable") === "true")
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastKeyTime > 120) {
+        buffer = "";
+      }
+      lastKeyTime = now;
+
+      if (e.key === "Enter") {
+        if (buffer.length >= 3) {
+          e.preventDefault();
+          const code = buffer.trim();
+          buffer = "";
+          const found = findByBarcode(activeProducts, code);
+          if (found) {
+            add(found);
+            playScanBeep();
+            toast.success(`تمت إضافة "${found.name}" بواسطة قارئ الباركود`);
+          } else {
+            toast.error(`لا يوجد منتج مطابق للباركود: ${code}`);
+          }
+        }
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        buffer += e.key;
+      }
+    };
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [dialog, receipt, activeProducts, add]);
+
+  // Keyboard shortcuts (ignored while a window is open).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (dialog || receipt) return;
+      if (e.key === "F3") {
+        e.preventDefault();
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+      } else if (e.key === "F4" && lines.length) {
+        e.preventDefault();
+        setDialog("discount");
+      } else if (e.key === "F7" && lines.length) {
+        e.preventDefault();
+        setDialog("hold");
+      } else if (e.key === "F8") {
+        e.preventDefault();
+        setDialog("quick-item");
+      } else if (e.key === "F9" && lines.length) {
+        e.preventDefault();
+        openCheckoutWithStockCheck();
+      } else if (e.key === "Delete" && e.ctrlKey && lines.length) {
+        e.preventDefault();
+        setDialog("clear");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialog, receipt, lines.length, openCheckoutWithStockCheck]);
+
+  const sell = useMutation({
+    mutationFn: (p: {
+      method: Parameters<typeof completeSale>[0]["method"];
+      paid: number;
+      customerId: string | null;
+    }) =>
+      completeSale({
+        lines,
+        discount: discountValue,
+        method: p.method,
+        paid: p.paid,
+        customerId: p.customerId,
+      }),
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  const confirmSale = (p: {
+    method: Parameters<typeof completeSale>[0]["method"];
+    paid: number;
+    customer: { id: string; name: string } | null;
+  }) => {
+    const snapshot = lines;
+    sell.mutate(
+      { method: p.method, paid: p.paid, customerId: p.customer?.id ?? null },
+      {
+        onSuccess: (r) => {
+          setReceipt({
+            invoiceNo: r.invoice_no,
+            createdAt: new Date().toISOString(),
+            cashierName: staff?.fullName ?? "",
+            customerName: p.customer?.name ?? null,
+            method: p.method,
+            lines: snapshot,
+            subtotal: r.subtotal,
+            discount: r.discount,
+            total: r.total,
+            paid: r.paid_amount,
+            change: r.change_amount,
+          });
+          // Log per-product offer discounts separately so reports reflect true profit impact
+          let prodDiscountSum = 0;
+          let prodOriginalSum = 0;
+          const byId = new Map(products.map((pr) => [pr.id, pr]));
+          for (const line of snapshot) {
+            const orig = byId.get(line.productId);
+            if (orig) {
+              const eff = getEffectiveProductPrice(orig);
+              if (eff.hasDiscount) {
+                prodDiscountSum += eff.discountPerUnit * line.quantity;
+                prodOriginalSum += eff.originalPrice * line.quantity;
+              }
+            }
+          }
+          if (prodDiscountSum > 0) {
+            recordProductDiscountSale(prodDiscountSum, prodOriginalSum);
+          }
+
+          setDialog(null);
+          deductDisplayStockAfterSale(snapshot, products);
+          setLines([]);
+          setDiscount(null);
+          toast.success(`تم البيع — فاتورة رقم ${r.invoice_no}`);
+          void qc.invalidateQueries({ queryKey: ["products"] });
+          void qc.invalidateQueries({ queryKey: ["inventory-movements"] });
+          void qc.invalidateQueries({ queryKey: ["pos-shift", shift.id] });
+          void qc.invalidateQueries({ queryKey: ["sales"] });
+        },
+      },
+    );
+  };
+
+  const totalItemCount = cartCount(lines);
+
+  return (
+    <div className="page-container space-y-4">
+      {/* ── Collapsible Shift Status Bar (Ultra Compact by Default) ── */}
+      <div className="rounded-2xl border border-border bg-surface shadow-xs transition-all duration-200 overflow-hidden">
+        {/* Compact Strip Header (Always visible, sleek and minimal) */}
+        <div className="flex items-center justify-between px-4 py-2 bg-surface-subtle/50">
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <ShoppingCart className="size-4" />
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-foreground">الوردية نشطة</span>
+              <span className="size-1.5 rounded-full bg-success animate-pulse" />
+              <span className="text-[11px] text-muted-foreground hidden sm:inline">
+                · الكاشير: {staff?.fullName ?? "المستخدم الحالي"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {/* Compact Returns & Exchange Quick Button */}
+            <Button
+              variant="ghost"
+              size="sm"
+              asChild
+              className="h-7 px-2.5 text-xs font-semibold text-muted-foreground hover:text-warning hover:bg-warning/10 border border-border/60 rounded-lg gap-1"
+              title="فتح شاشة المرتجعات والاستبدال"
+            >
+              <Link to="/returns">
+                <RotateCcw className="size-3" />
+                <span>المرتجعات</span>
+              </Link>
+            </Button>
+
+            {heldSales.length > 0 && (
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => setDialog("held")}
+                className="h-7 text-xs bg-warning hover:bg-warning/90 text-warning-foreground font-bold px-2.5 gap-1 shadow-2xs"
+              >
+                <Layers className="size-3" />
+                <span>المؤجلة</span>
+                <span className="rounded-full bg-warning-foreground/20 px-1 text-[10px] num">
+                  {heldSales.length}
+                </span>
+              </Button>
+            )}
+
+            {/* Collapse / Expand Toggle Arrow */}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShiftBarExpanded((prev) => !prev)}
+              className="h-7 px-2.5 text-xs text-muted-foreground hover:text-foreground gap-1 border border-border/60 hover:border-border rounded-lg transition"
+              title={shiftBarExpanded ? "طي تفاصيل الوردية" : "إظهار تفاصيل الوردية وإغلاقها"}
+            >
+              <span className="text-[11px] font-medium hidden sm:inline">
+                {shiftBarExpanded ? "إخفاء التفاصيل" : "تفاصيل الوردية"}
+              </span>
+              {shiftBarExpanded ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </Button>
+          </div>
+        </div>
+
+        {/* Collapsible Expanded Details Panel */}
+        {shiftBarExpanded && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3 bg-surface animate-in fade-in duration-150">
+            <div className="text-xs text-muted-foreground">
+              مفتوحة منذ {formatDateTime(shift.opened_at)} · الكاشير:{" "}
+              {staff?.fullName ?? "المستخدم الحالي"}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2">
+                <div className="rounded-xl border border-border bg-surface-subtle px-3 py-1 text-xs">
+                  <span className="text-muted-foreground block text-[10px]">عهدة البداية</span>
+                  <span className="font-bold text-foreground num">
+                    <Money value={shift.opening_cash} />
+                  </span>
+                </div>
+                <div className="rounded-xl border border-border bg-surface-subtle px-3 py-1 text-xs">
+                  <span className="text-muted-foreground block text-[10px]">
+                    مبيعات اليوم ({formatNumber(sales.length)} فاتورة)
+                  </span>
+                  <span className="font-bold text-primary num">
+                    <Money value={shiftTotal} />
+                  </span>
+                </div>
+              </div>
+
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setDialog("close")}
+                className="gap-1.5 text-xs font-bold text-destructive hover:bg-destructive/10 border border-destructive/20"
+              >
+                <LockKeyhole className="size-3.5" />
+                <span>إغلاق الوردية</span>
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ── Main Workspace: Catalog (Right) + Locked Fixed Cart (Left) ── */}
+      <div
+        className={cn(
+          "grid gap-4 transition-all duration-300 lg:h-[calc(100dvh-11.5rem)] lg:overflow-hidden",
+          isSidebarCollapsed
+            ? "lg:grid-cols-[minmax(0,1fr)_520px] xl:grid-cols-[minmax(0,1fr)_580px] 2xl:grid-cols-[minmax(0,1fr)_640px]"
+            : "lg:grid-cols-[minmax(0,1fr)_450px] xl:grid-cols-[minmax(0,1fr)_500px] 2xl:grid-cols-[minmax(0,1fr)_560px]",
+        )}
+      >
+        {/* ── Products Catalog Panel (Fixed Filter Bar + Independent Scroll) ── */}
+        <div className="flex flex-col gap-2.5 lg:h-full lg:min-h-0">
+          {/* Fixed Category Filter Strip (Never Clipped) */}
+          {categories.length > 0 && (
+            <div className="shrink-0 scrollbar-thin flex items-center gap-1.5 overflow-x-auto py-1">
+              {!hasManyProducts && (
+                <button
+                  type="button"
+                  onClick={() => setCategory("all")}
+                  className={cn(
+                    "shrink-0 rounded-full px-3 py-1.5 text-[11px] font-bold transition-colors flex items-center gap-1.5 border",
+                    category === "all"
+                      ? "bg-primary text-primary-foreground border-primary shadow-2xs"
+                      : "bg-surface text-muted-foreground hover:text-foreground border-border hover:border-border-strong",
+                  )}
+                >
+                  <span>الكل</span>
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 text-[10px] num",
+                      category === "all" ? "bg-primary-foreground/20" : "bg-surface-subtle",
+                    )}
+                  >
+                    {categoryCounts["all"] ?? 0}
+                  </span>
+                </button>
+              )}
+
+              {categories.map((c) => {
+                const count = categoryCounts[c.id] ?? 0;
+                const isSelected = category === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCategory(isSelected && hasManyProducts ? "all" : c.id)}
+                    className={cn(
+                      "shrink-0 rounded-full px-3 py-1.5 text-[11px] font-bold transition-colors flex items-center gap-1.5 border",
+                      isSelected
+                        ? "bg-primary text-primary-foreground border-primary shadow-2xs"
+                        : "bg-surface text-muted-foreground hover:text-foreground border-border hover:border-border-strong",
+                    )}
+                  >
+                    <span>{c.name}</span>
+                    <span
+                      className={cn(
+                        "rounded-full px-1.5 text-[10px] num",
+                        isSelected ? "bg-primary-foreground/20" : "bg-surface-subtle",
+                      )}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin pe-1">
+            {hasManyProducts && category === "all" && displayedProducts.length > 0 && (
+              <div className="mb-2 flex items-center justify-between rounded-xl border border-primary/20 bg-primary-soft/20 px-3 py-1.5 text-xs">
+                <span className="font-extrabold text-primary flex items-center gap-1.5">
+                  <Sparkles className="size-3.5" />
+                  اقتراحات سريعة — الأكثر مبيعاً
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  اختر تصنيفاً أو امسح الباركود لعرض باقي المنتجات ({activeProducts.length})
+                </span>
+              </div>
+            )}
+            {displayedProducts.length === 0 ? (
+              <div className="rounded-2xl border border-border bg-surface p-10">
+                <EmptyState
+                  icon={PackageSearch}
+                  title={
+                    hasManyProducts && category === "all"
+                      ? "اختر تصنيفاً أو امسح الباركود"
+                      : products.length
+                        ? "لا توجد منتجات في هذا التصنيف"
+                        : "لا توجد منتجات مسجلة"
+                  }
+                  description={
+                    hasManyProducts && category === "all"
+                      ? "لعرض المنتجات بسرعة، اختر أحد التصنيفات بالأعلى أو اضغط F3 للبحث أو استخدم قارئ الباركود."
+                      : products.length
+                        ? "جرّب اختيار تصنيف آخر"
+                        : "أضف منتجاتك من شاشة إدارة المنتجات أولاً للبدء في البيع"
+                  }
+                />
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {displayedProducts.map((p) => {
+                  const cartLine = lines.find((l) => l.productId === p.id);
+                  const inCartQty = cartLine?.quantity ?? 0;
+                  const inCart = inCartQty > 0;
+                  const split = getProductStockSplit(p);
+                  const outOfStock = split.totalStock <= 0;
+                  const lowStock = !outOfStock && split.displayStock <= p.min_stock;
+                  const iconMeta = productIconMap.get(p.id) ?? resolveProductIcon(p.name, p.id);
+                  const eff = getEffectiveProductPrice(p);
+
+                  return (
+                    <div
+                      key={p.id}
+                      onClick={() => add(p)}
+                      {...livEntityProps("product", p.id)}
+                      className={cn(
+                        "group flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-colors duration-150 select-none cursor-pointer",
+                        outOfStock
+                          ? "border-destructive/30 bg-destructive/5 hover:border-destructive/60"
+                          : "bg-surface hover:shadow-sm hover:border-primary/50 active:scale-[0.995] border-border-strong/70 dark:border-border",
+                        inCart && !outOfStock
+                          ? "border-primary ring-1 ring-primary/25 bg-primary-soft/15"
+                          : lowStock && !outOfStock
+                            ? "border-warning/50 hover:border-warning"
+                            : "",
+                      )}
+                    >
+                      {/* 1. Product Icon / Emoji */}
+                      <div
+                        className={cn(
+                          "flex size-10 items-center justify-center rounded-xl border shrink-0 transition-transform group-hover:scale-105",
+                          iconMeta.bgClass,
+                        )}
+                      >
+                        {iconMeta.render("size-6")}
+                      </div>
+
+                      {/* 2. Product Name + Discount Badge */}
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                        <h3 className="text-sm font-extrabold text-foreground truncate">
+                          {p.name}
+                        </h3>
+                        {isWeightUnit(p.unit) && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-info/15 px-1.5 py-0.5 text-[9px] font-extrabold text-info border border-info/30">
+                            <Scale className="size-2.5" />
+                            كيلو
+                          </span>
+                        )}
+                        {eff.hasDiscount && (
+                          <span className="inline-flex shrink-0 items-center rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-extrabold text-violet-700 dark:text-violet-300 border border-violet-500/30">
+                            خصم
+                          </span>
+                        )}
+                        {inCart && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[10px] font-bold text-primary-foreground">
+                            <Check className="size-2.5" />
+                            <span className="num">{qty(inCartQty)}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Divider */}
+                      <span className="h-6 w-px bg-border/80 shrink-0" aria-hidden />
+
+                      {/* 3. Inline Price (Before + After Discount on the same horizontal line) */}
+                      <div className="shrink-0 flex items-center gap-2">
+                        {eff.hasDiscount ? (
+                          <>
+                            <span className="text-[11px] text-muted-foreground line-through num">
+                              {formatNumber(eff.originalPrice)}
+                            </span>
+                            <Money
+                              value={eff.effectivePrice}
+                              className="text-base font-black text-emerald-600 dark:text-emerald-400"
+                            />
+                          </>
+                        ) : (
+                          <Money value={p.price} className="text-base font-black text-primary" />
+                        )}
+                      </div>
+
+                      {/* Divider */}
+                      <span className="h-6 w-px bg-border/80 shrink-0" aria-hidden />
+
+                      {/* 4. Available Quantity (Display + Warehouse) */}
+                      <div className="shrink-0 min-w-[82px] flex flex-col items-center gap-0.5">
+                        {outOfStock ? (
+                          <span className="rounded-full bg-destructive/15 px-2.5 py-0.5 text-[11px] font-extrabold text-destructive border border-destructive/20">
+                            نفد (اضغط للإضافة)
+                          </span>
+                        ) : lowStock ? (
+                          <span className="rounded-full bg-warning/20 px-2.5 py-0.5 text-[11px] font-extrabold text-warning border border-warning/30 num">
+                            عرض: {qty(split.displayStock)} {p.unit}
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-surface-subtle px-2.5 py-0.5 text-[11px] font-semibold text-foreground/80 border border-border/60 num">
+                            عرض: {qty(split.displayStock)} {p.unit}
+                          </span>
+                        )}
+                        {split.warehouseStock > 0 && (
+                          <span className="text-[10px] font-bold text-primary num">
+                            مخزن: {qty(split.warehouseStock)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* 5. Add Button */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!outOfStock) add(p);
+                        }}
+                        aria-label={`إضافة ${p.name}`}
+                        className={cn(
+                          "flex size-9 shrink-0 items-center justify-center rounded-xl transition-all duration-150",
+                          outOfStock
+                            ? "bg-muted text-muted-foreground cursor-not-allowed"
+                            : inCart
+                              ? "bg-primary text-primary-foreground shadow-xs hover:bg-primary/90"
+                              : "bg-surface-subtle border border-border text-foreground group-hover:bg-primary group-hover:text-primary-foreground group-hover:border-primary",
+                        )}
+                      >
+                        <Plus className="size-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ── Cart / Invoice Panel (Locked Fixed Height, Maximum Items Space) ── */}
+        <div className="flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-md lg:h-full lg:min-h-0">
+          {/* Ultra-Compact Top Bar: Count + Quick Item + Hold + Clear */}
+          <div className="flex items-center justify-between gap-1.5 border-b border-border bg-surface-subtle/50 px-2.5 py-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <ShoppingCart className="size-4" />
+              </span>
+              <span className="text-xs font-extrabold text-foreground truncate num">
+                {lines.length > 0 ? `${lines.length} صنف (${qty(totalItemCount)})` : "السلة فارغة"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDialog("quick-item")}
+                className="flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2.5 py-1 text-[11px] font-extrabold text-primary shadow-2xs hover:bg-primary hover:text-primary-foreground transition-colors"
+                title="إضافة منتج مؤقت / خدمة (F8)"
+              >
+                <Sparkles className="size-3" />
+                <span>+ منتج مؤقت</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!lines.length}
+                onClick={() => setDialog("hold")}
+                className="flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-bold text-amber-700 dark:text-amber-300 shadow-2xs hover:bg-amber-500/20 transition-colors disabled:opacity-40"
+                title="تأجيل الفاتورة (F7)"
+              >
+                <PauseCircle className="size-3" />
+                <span>تأجيل</span>
+              </button>
+
+              {lines.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDialog("clear")}
+                  className="flex items-center gap-1 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-[11px] font-bold text-destructive shadow-2xs hover:bg-destructive hover:text-destructive-foreground transition-colors"
+                  title="تفريغ الفاتورة (Ctrl+Del)"
+                >
+                  <Trash2 className="size-3" />
+                  <span>تفريغ</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Cart Item Rows */}
+          <div className="scrollbar-thin flex-1 overflow-y-auto p-3 space-y-2">
+            {lines.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-3 py-16 text-center text-muted-foreground">
+                <div className="flex size-14 items-center justify-center rounded-2xl bg-surface-subtle border border-border">
+                  <Package className="size-7 text-muted-foreground/40" />
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-foreground">السلة فارغة حالياً</p>
+                  <p className="text-xs text-muted-foreground mt-1 max-w-[200px]">
+                    اضغط على أي منتج من القائمة أو امسح الباركود لبدء الفاتورة
+                  </p>
+                </div>
+              </div>
+            ) : (
+              lines.map((l) => {
+                const isMaxStock =
+                  l.quantity >= l.stock &&
+                  !l.productId.startsWith("custom-") &&
+                  !l.productId.startsWith("service-");
+                const iconMeta = resolveProductIcon(l.name, l.productId);
+                return (
+                  <div
+                    key={l.productId}
+                    className="flex items-center gap-2.5 rounded-xl border border-border/70 bg-surface px-3 py-2 shadow-2xs hover:border-primary/40 transition"
+                  >
+                    {/* Icon */}
+                    <div
+                      className={cn(
+                        "hidden sm:flex size-8 items-center justify-center rounded-lg border shrink-0",
+                        iconMeta.bgClass,
+                      )}
+                    >
+                      {iconMeta.render("size-4.5")}
+                    </div>
+
+                    {/* Name & Unit Price (Shows original crossed-out price if discounted) */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-xs sm:text-sm font-bold text-foreground truncate">
+                          {l.name}
+                        </p>
+                        {l.originalPrice && l.originalPrice > l.price && (
+                          <span className="shrink-0 rounded-full bg-violet-500/15 px-1.5 py-0 text-[9px] font-extrabold text-violet-700 dark:text-violet-300 border border-violet-500/30">
+                            خصم
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className="text-[11px] text-muted-foreground num">
+                          سعر القطعة:{" "}
+                          <strong className="text-foreground">{formatNumber(l.price)} ج.م</strong>
+                        </span>
+                        {l.originalPrice && l.originalPrice > l.price && (
+                          <span className="text-[10px] text-muted-foreground/75 line-through num">
+                            {formatNumber(l.originalPrice)} ج.م
+                          </span>
+                        )}
+                        {isMaxStock && (
+                          <span className="text-[10px] font-bold text-warning bg-warning/10 rounded px-1 py-0.2">
+                            أقصى كمية
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Stepper */}
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`إنقاص ${l.name}`}
+                        onClick={() =>
+                          updateQuantity(
+                            l.productId,
+                            round2(l.quantity - (isWeightUnit(l.unit) ? 0.25 : 1)),
+                            l.stock,
+                            l.name,
+                          )
+                        }
+                        className="size-7 rounded-lg border border-border bg-surface flex items-center justify-center text-foreground hover:bg-surface-subtle active:scale-95 transition"
+                      >
+                        <Minus className="size-3" />
+                      </button>
+
+                      <input
+                        aria-label={`كمية ${l.name}`}
+                        className="num h-7 w-12 rounded-lg border border-border bg-surface-subtle px-1 text-center text-xs font-bold text-foreground focus:outline-none focus:ring-1 focus:ring-primary focus:bg-surface"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={l.quantity}
+                        onChange={(e) =>
+                          updateQuantity(l.productId, Number(e.target.value), l.stock, l.name)
+                        }
+                      />
+
+                      <button
+                        type="button"
+                        aria-label={`زيادة ${l.name}`}
+                        disabled={isMaxStock}
+                        onClick={() =>
+                          updateQuantity(
+                            l.productId,
+                            round2(l.quantity + (isWeightUnit(l.unit) ? 0.25 : 1)),
+                            l.stock,
+                            l.name,
+                          )
+                        }
+                        className="size-7 rounded-lg border border-border bg-surface flex items-center justify-center text-foreground hover:bg-surface-subtle active:scale-95 transition disabled:opacity-40"
+                      >
+                        <Plus className="size-3" />
+                      </button>
+                    </div>
+
+                    {/* Line Total & Remove */}
+                    <div className="flex items-center gap-1.5 shrink-0 border-s border-border/60 ps-2">
+                      <Money
+                        value={lineTotal(l)}
+                        className="text-xs sm:text-sm font-black text-primary min-w-[54px] justify-end"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`حذف ${l.name}`}
+                        onClick={() => setLines((c) => setLineQuantity(c, l.productId, 0))}
+                        className="size-6 flex items-center justify-center rounded-md text-muted-foreground/60 hover:text-destructive hover:bg-destructive/10 transition"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Cart Financial Summary & Checkout */}
+          <div className="border-t border-border bg-surface p-3 space-y-2">
+            {/* Slim Subtotal + Discount Row */}
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-muted-foreground">
+                <span>المجموع الفرعي:</span>
+                <Money value={subtotal} className="font-bold text-foreground text-xs" />
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {discountValue > 0 && (
+                  <Money value={-discountValue} tone="negative" className="text-xs font-bold" />
+                )}
+                <button
+                  type="button"
+                  disabled={!lines.length}
+                  onClick={() => setDialog("discount")}
+                  className="flex items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-extrabold text-violet-700 dark:text-violet-300 shadow-2xs hover:bg-violet-500/20 transition-colors disabled:opacity-40"
+                >
+                  <BadgePercent className="size-3" />
+                  <span>{discountValue > 0 ? "تعديل الخصم" : "خصم"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Total Highlight Box */}
+            <div className="flex items-center justify-between rounded-xl border border-primary/25 bg-primary-soft/30 px-3.5 py-2">
+              <span className="text-sm font-extrabold text-foreground">الإجمالي الكلي</span>
+              <Money value={total} className="text-xl sm:text-2xl font-black text-primary" />
+            </div>
+
+            {/* Checkout Action Button + Collapsible Shortcuts Trigger */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!lines.length}
+                onClick={openCheckoutWithStockCheck}
+                className={cn(
+                  "flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-sm sm:text-base font-black transition-all duration-200 shadow-md",
+                  lines.length
+                    ? "bg-success text-success-foreground hover:bg-success/90 hover:shadow-lg active:scale-[0.99] cursor-pointer"
+                    : "bg-surface-subtle text-muted-foreground border border-border cursor-not-allowed",
+                )}
+              >
+                <CreditCard className="size-4 sm:size-5" />
+                <span>إتمام عملية الدفع</span>
+                <kbd
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 text-[10px] font-bold",
+                    lines.length
+                      ? "border-success-foreground/40 bg-success-foreground/10"
+                      : "border-border",
+                  )}
+                >
+                  F9
+                </kbd>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowShortcuts((v) => !v)}
+                title="إظهار / إخفاء اختصارات لوحة المفاتيح"
+                className="flex h-11 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-subtle px-2.5 text-[11px] font-bold text-muted-foreground hover:text-foreground transition"
+              >
+                ؟
+              </button>
+            </div>
+
+            {/* Collapsible Keyboard Shortcuts Hint Bar */}
+            {showShortcuts && (
+              <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 pt-1.5 text-[10px] text-muted-foreground border-t border-border/50 animate-in fade-in duration-150">
+                <span>
+                  <kbd className="font-bold text-foreground">F3</kbd> بحث
+                </span>
+                <span>·</span>
+                <span>
+                  <kbd className="font-bold text-foreground">F4</kbd> خصم
+                </span>
+                <span>·</span>
+                <span>
+                  <kbd className="font-bold text-foreground">F7</kbd> تأجيل
+                </span>
+                <span>·</span>
+                <span>
+                  <kbd className="font-bold text-foreground">F8</kbd> صنف سريع
+                </span>
+                <span>·</span>
+                <span>
+                  <kbd className="font-bold text-foreground">F9</kbd> دفع
+                </span>
+                <span>·</span>
+                <span>
+                  <kbd className="font-bold text-foreground">Ctrl+Del</kbd> تفريغ
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {dialog === "discount" && (
+        <DiscountDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          subtotal={subtotal}
+          current={discount}
+          roles={roles}
+          maxPercent={settings.cashierMaxDiscountPercent}
+          onApply={setDiscount}
+        />
+      )}
+      {dialog === "stock-resolution" && (
+        <StockResolutionDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          issues={stockValidation.issues}
+          products={products}
+          onResolvedContinue={() => setDialog("checkout")}
+          onAutoHoldInvoice={() => void handleAutoHoldStockInvoice()}
+        />
+      )}
+      {dialog === "checkout" && (
+        <CheckoutDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          total={total}
+          customers={customers}
+          pending={sell.isPending}
+          onConfirm={confirmSale}
+        />
+      )}
+      {dialog === "hold" && (
+        <HoldSaleDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          lines={lines}
+          discount={discount}
+          shiftId={shift.id}
+          staffName={staff?.fullName}
+          onHoldSuccess={clearCart}
+        />
+      )}
+      {dialog === "held" && (
+        <HeldSalesDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          products={products}
+          onSelectHeld={handleResumeHeldSale}
+        />
+      )}
+      {dialog === "quick-item" && (
+        <QuickItemDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          onAdd={handleAddQuickItem}
+        />
+      )}
+      {dialog === "close" && (
+        <CloseShiftDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          shift={shift}
+          sales={sales}
+        />
+      )}
+      <CashDrawerDialog
+        open={drawerDetailsOpen}
+        onOpenChange={setDrawerDetailsOpen}
+        shift={shift}
+        onCloseShiftRequest={() => setDialog("close")}
+      />
+      <ConfirmDialog
+        open={dialog === "clear"}
+        onOpenChange={(o) => !o && setDialog(null)}
+        title="تفريغ السلة؟"
+        description="سيتم حذف كل المنتجات من السلة الحالية."
+        confirmLabel="تفريغ"
+        tone="danger"
+        onConfirm={() => {
+          clearCart();
+          setDialog(null);
+        }}
+      />
+
+      <Dialog
+        open={!!receipt}
+        onOpenChange={(o) => {
+          if (!o) {
+            setReceipt(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>تم البيع بنجاح</DialogTitle>
+            <DialogDescription>اطبع الإيصال للعميل أو ابدأ بيعًا جديدًا.</DialogDescription>
+          </DialogHeader>
+          <div className="scrollbar-thin max-h-[50dvh] overflow-y-auto rounded-lg border border-border">
+            {receipt && <Receipt data={receipt} />}
+          </div>
+          <DialogFooter className="flex-wrap gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setReceipt(null);
+              }}
+            >
+              بيع جديد
+            </Button>
+            {receipt && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    const txt = formatInvoiceShareText({
+                      storeName: getStoreProfileSettings().storeName || "LIV Cashier",
+                      invoiceNo: receipt.invoiceNo,
+                      createdAt: receipt.createdAt,
+                      cashierName: receipt.cashierName,
+                      customerName: receipt.customerName,
+                      methodLabel: PAYMENT_LABELS[receipt.method],
+                      lines: receipt.lines,
+                      subtotal: receipt.subtotal,
+                      discount: receipt.discount,
+                      total: receipt.total,
+                      paid: receipt.paid,
+                      change: receipt.change,
+                    });
+                    shareInvoiceViaWhatsApp(txt);
+                  }}
+                >
+                  واتساب
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={async () => {
+                    const txt = formatInvoiceShareText({
+                      storeName: getStoreProfileSettings().storeName || "LIV Cashier",
+                      invoiceNo: receipt.invoiceNo,
+                      createdAt: receipt.createdAt,
+                      cashierName: receipt.cashierName,
+                      customerName: receipt.customerName,
+                      methodLabel: PAYMENT_LABELS[receipt.method],
+                      lines: receipt.lines,
+                      subtotal: receipt.subtotal,
+                      discount: receipt.discount,
+                      total: receipt.total,
+                      paid: receipt.paid,
+                      change: receipt.change,
+                    });
+                    const res = await shareInvoiceExternal(`فاتورة #${receipt.invoiceNo}`, txt);
+                    toast.success(res === "shared" ? "تمت مشاركة الفاتورة" : "تم نسخ الفاتورة");
+                  }}
+                >
+                  مشاركة
+                </Button>
+              </>
+            )}
+            <Button onClick={() => window.print()}>
+              <Printer /> طباعة الإيصال
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <PrintableReceipt data={receipt} />
+      {scaleProduct && (
+        <WeightScaleDialog
+          product={scaleProduct}
+          onClose={() => setScaleProduct(null)}
+          onConfirm={(weightKg) => {
+            const eff = getEffectiveProductPrice(scaleProduct);
+            const r = addToCart(
+              lines,
+              {
+                ...scaleProduct,
+                price: eff.effectivePrice,
+                originalPrice: eff.hasDiscount ? eff.originalPrice : undefined,
+              },
+              weightKg,
+            );
+            if (r.ok) {
+              setLines(r.lines);
+              setScaleProduct(null);
+            } else {
+              toast.error(`لا تتوفر كمية كافية في المخزون من "${scaleProduct.name}"`);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,976 @@
+import { useMutation, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { createFileRoute, useRouter } from "@tanstack/react-router";
+import {
+  DatabaseBackup,
+  Download,
+  ImagePlus,
+  Percent,
+  Printer,
+  RotateCcw,
+  ScanSearch,
+  Settings2,
+  Store,
+  SwatchBook,
+  Trash2,
+  Upload,
+  User,
+} from "lucide-react";
+import { lazy, Suspense, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
+import { toast } from "sonner";
+
+import { Field } from "@/components/app/field";
+import { PageHeader } from "@/components/app/page-header";
+import { Receipt } from "@/components/pos/receipt";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { currentStaffQuery } from "@/hooks/use-current-staff";
+import { supabase } from "@/integrations/supabase/client";
+import {
+  applyLocalStoreSnapshot,
+  isDesktopApp,
+  triggerDesktopBackup,
+  type DesktopBackupInfo,
+} from "@/lib/desktop-bridge";
+import { errorMessage } from "@/lib/catalog";
+import {
+  getLocalAccounts,
+  getStoredMockUser,
+  updateLocalAccountPassword,
+  type LocalAccountPublic,
+} from "@/lib/mock-auth";
+import { storeSettingsQuery } from "@/lib/pos-data";
+import {
+  getLensSettings,
+  LENS_ENTITY_LABELS,
+  resetLensSettings,
+  saveLensSettings,
+  type LensHighlightColor,
+  type LensInspectionDepth,
+  type LivLensSettings,
+} from "@/lib/ai/lens-settings";
+import type { AiSemanticType } from "@/lib/ai/types";
+import { APP_NAME, pageMeta } from "@/lib/seo";
+import {
+  DEFAULT_STORE_PROFILE,
+  getStoreProfileSettings,
+  saveStoreProfileSettings,
+} from "@/lib/store-profile";
+import { Skeleton } from "@/components/ui/skeleton";
+
+const LazyDesignSystemPage = lazy(() =>
+  import("@/routes/_authenticated/design-system").then((m) => ({ default: m.DesignSystemPage })),
+);
+
+export const Route = createFileRoute("/_authenticated/settings")({
+  head: () => ({
+    meta: pageMeta("الإعدادات", "بيانات المحل، بانر الفاتورة، سلوك البيع، ومكتبة المكونات."),
+  }),
+  loader: ({ context }) =>
+    Promise.all([
+      context.queryClient.ensureQueryData(storeSettingsQuery),
+      context.queryClient.ensureQueryData(currentStaffQuery),
+    ]),
+  component: SettingsPage,
+  errorComponent: ({ error }) => <SettingsErrorBox error={error} />,
+});
+
+function SettingsErrorBox({ error }: { error: unknown }) {
+  const router = useRouter();
+  return (
+    <div role="alert" className="page-container">
+      <div className="rounded-xl border border-destructive/30 bg-destructive-soft p-6 text-center space-y-3">
+        <p className="text-sm font-bold text-destructive">{errorMessage(error)}</p>
+        <Button variant="secondary" onClick={() => router.invalidate()}>
+          إعادة المحاولة
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsPage() {
+  const qc = useQueryClient();
+  const { data: settings } = useSuspenseQuery(storeSettingsQuery);
+  const { data: staff } = useSuspenseQuery(currentStaffQuery);
+  const isAdmin = staff?.roles.includes("admin") ?? false;
+
+  const [pct, setPct] = useState(String(settings.cashierMaxDiscountPercent));
+  const [profile, setProfile] = useState(() => getStoreProfileSettings());
+  const [lensCfg, setLensCfg] = useState<LivLensSettings>(() => getLensSettings());
+  const [desktopBackupDir, setDesktopBackupDir] = useState<string>("");
+  const [desktopBackups, setDesktopBackups] = useState<DesktopBackupInfo[]>([]);
+  const [localAccounts, setLocalAccounts] = useState<LocalAccountPublic[]>(() =>
+    getLocalAccounts(),
+  );
+  const [newPasswords, setNewPasswords] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!isDesktopApp() || !window.livDesktop) return;
+    void window.livDesktop.getBackupDir().then(setDesktopBackupDir);
+    void window.livDesktop.listBackups().then(setDesktopBackups);
+  }, []);
+
+  const updateLensCfg = (next: LivLensSettings, msg?: string) => {
+    const saved = saveLensSettings(next);
+    setLensCfg(saved);
+    if (msg) toast.success(msg);
+  };
+
+  const saveDiscount = useMutation({
+    mutationFn: async () => {
+      const value = Number(pct);
+      if (!Number.isFinite(value) || value < 0 || value > 100)
+        throw new Error("أدخل نسبة بين 0 و 100");
+      if (getStoredMockUser()) {
+        localStorage.setItem(
+          "liv:mock-store-settings",
+          JSON.stringify({ cashierMaxDiscountPercent: value }),
+        );
+        return;
+      }
+      const { data, error } = await supabase
+        .from("store_settings")
+        .update({ cashier_max_discount_percent: value })
+        .eq("id", true)
+        .select("id");
+      if (error) throw error;
+      if (!data.length) throw new Error("ليست لديك صلاحية لهذا الإجراء");
+    },
+    onSuccess: () => {
+      toast.success("تم حفظ حد خصم الكاشير");
+      void qc.invalidateQueries({ queryKey: ["store-settings"] });
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  const handleSaveProfile = (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!isAdmin) return;
+    if (!profile.storeName.trim()) {
+      toast.error("اسم المحل مطلوب");
+      return;
+    }
+    const cleaned = {
+      ...profile,
+      storeName: profile.storeName.trim(),
+      storePhone: profile.storePhone.trim(),
+      storeAddress: profile.storeAddress.trim(),
+      receiptFooter: profile.receiptFooter.trim(),
+      taxPercent: Number(profile.taxPercent) || 0,
+    };
+    setProfile(cleaned);
+    saveStoreProfileSettings(cleaned);
+    toast.success("تم حفظ إعدادات المحل والفاتورة بنجاح");
+  };
+
+  const handleBannerUpload = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 700 * 1024) {
+      toast.error("حجم البانر كبير جداً (الحد الأقصى 700 كيلوبايت)");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setProfile((p) => ({ ...p, storeLogoDataUrl: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleExportBackup = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      storeProfile: getStoreProfileSettings(),
+      rolePermissions: localStorage.getItem("liv:role-permissions-v1"),
+      staffList: localStorage.getItem("liv:staff-directory-v1"),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `liv-settings-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success("تم تصدير نسخة احتياطية من الإعدادات والصلاحيات");
+  };
+
+  const handleImportBackup = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        if (parsed.storeProfile) {
+          saveStoreProfileSettings({ ...DEFAULT_STORE_PROFILE, ...parsed.storeProfile });
+          setProfile(getStoreProfileSettings());
+        }
+        if (parsed.rolePermissions)
+          localStorage.setItem("liv:role-permissions-v1", parsed.rolePermissions);
+        if (parsed.staffList) localStorage.setItem("liv:staff-directory-v1", parsed.staffList);
+        void qc.invalidateQueries();
+        toast.success("تمت استعادة النسخة الاحتياطية بنجاح");
+      } catch {
+        toast.error("ملف النسخة الاحتياطية غير صالح");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleResetProfile = () => {
+    if (!isAdmin) return;
+    setProfile(DEFAULT_STORE_PROFILE);
+    saveStoreProfileSettings(DEFAULT_STORE_PROFILE);
+    toast.success("تمت استعادة إعدادات المحل الافتراضية");
+  };
+
+  return (
+    <div className="page-container space-y-6">
+      <PageHeader
+        title="الإعدادات العامة"
+        description="تحكم شامل في بيانات المحل، بانر الفاتورة، إعدادات نقطة البيع، النسخ الاحتياطي، ومكتبة المكونات."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="gap-1.5 px-3 py-1.5 text-xs font-bold">
+              <Store className="size-3.5 text-primary" />
+              <span>المنصة: {APP_NAME}</span>
+            </Badge>
+            {staff?.fullName && (
+              <Badge variant="secondary" className="gap-1.5 px-3 py-1.5 text-xs font-bold">
+                <User className="size-3.5 text-primary" />
+                <span>المستخدم الحالي: {staff.fullName}</span>
+              </Badge>
+            )}
+          </div>
+        }
+      />
+
+      <Tabs defaultValue="store" className="space-y-6">
+        <TabsList className="flex flex-wrap h-auto gap-1.5 p-1.5 bg-surface-subtle border border-border rounded-xl w-full justify-start">
+          <TabsTrigger value="store" className="gap-1.5 text-xs font-bold py-2 px-3.5">
+            <Store className="size-4" />
+            <span>المحل وبانر الفاتورة</span>
+          </TabsTrigger>
+          <TabsTrigger value="pos" className="gap-1.5 text-xs font-bold py-2 px-3.5">
+            <Settings2 className="size-4" />
+            <span>البيع والطباعة والضرائب</span>
+          </TabsTrigger>
+          <TabsTrigger value="backup" className="gap-1.5 text-xs font-bold py-2 px-3.5">
+            <DatabaseBackup className="size-4" />
+            <span>النسخ الاحتياطي</span>
+          </TabsTrigger>
+          <TabsTrigger value="lens" className="gap-1.5 text-xs font-bold py-2 px-3.5">
+            <ScanSearch className="size-4" />
+            <span>عدسة LIV والذكاء</span>
+          </TabsTrigger>
+          <TabsTrigger value="library" className="gap-1.5 text-xs font-bold py-2 px-3.5">
+            <SwatchBook className="size-4" />
+            <span>مكتبة المكونات</span>
+          </TabsTrigger>
+        </TabsList>
+
+        {/* Tab 1: Store & Horizontal Receipt Banner */}
+        <TabsContent value="store" className="m-0">
+          <div className="grid gap-6 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Store className="size-5 text-primary" aria-hidden />
+                  بيانات المحل وبانر الفاتورة العرضي
+                </CardTitle>
+                <CardDescription>
+                  ارفع صورة بانر عرضية (مستطيلة) لتكون ترويسة الفاتورة المطبوعة، دون تغيير اسم موقع{" "}
+                  {APP_NAME}.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form className="grid gap-4" onSubmit={handleSaveProfile}>
+                  {/* Horizontal Banner Upload */}
+                  <div className="rounded-xl border border-dashed border-border bg-surface-subtle/40 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-extrabold text-foreground">
+                          بانر الفاتورة العرضي (مستطيل أفقي)
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          يفضل نسبة عرض إلى ارتفاع 3:1 (مثل 900×300 بكسل) ليملأ عرض الفاتورة
+                          بالكامل.
+                        </p>
+                      </div>
+                      {isAdmin && (
+                        <div className="flex items-center gap-2">
+                          <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-bold hover:bg-surface-subtle transition">
+                            <ImagePlus className="size-3.5 text-primary" />
+                            <span>{profile.storeLogoDataUrl ? "تغيير البانر" : "رفع بانر"}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={handleBannerUpload}
+                            />
+                          </label>
+                          {profile.storeLogoDataUrl && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setProfile((p) => ({ ...p, storeLogoDataUrl: "" }))}
+                              className="text-destructive hover:text-destructive px-2"
+                              title="حذف البانر"
+                            >
+                              <Trash2 className="size-4" />
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {profile.storeLogoDataUrl ? (
+                      <img
+                        src={profile.storeLogoDataUrl}
+                        alt="معاينة بانر الفاتورة"
+                        className="w-full aspect-[3/1] max-h-28 rounded-lg border border-border bg-white object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-20 w-full items-center justify-center rounded-lg border border-border bg-surface text-xs text-muted-foreground gap-2">
+                        <ImagePlus className="size-5 opacity-60" />
+                        <span>لم يتم رفع بانر عرضي بعد</span>
+                      </div>
+                    )}
+
+                    {profile.storeLogoDataUrl && (
+                      <div className="flex items-center justify-between rounded-lg bg-surface px-3 py-2 border border-border/60">
+                        <div>
+                          <span className="text-xs font-bold text-foreground block">
+                            إخفاء الاسم والهاتف النصي مع البانر
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            لتجنب التكرار إذا كان البانر يحتوي بالفعل على اسم المحل ورقم الهاتف
+                          </span>
+                        </div>
+                        <Switch
+                          checked={profile.hideTextWhenBanner !== false}
+                          disabled={!isAdmin}
+                          onCheckedChange={(v) =>
+                            setProfile((p) => ({ ...p, hideTextWhenBanner: v }))
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label="اسم المحل / النشاط التجاري" required>
+                      <Input
+                        value={profile.storeName}
+                        onChange={(e) => setProfile((p) => ({ ...p, storeName: e.target.value }))}
+                        placeholder="مثال: ماركت الأمل"
+                        disabled={!isAdmin}
+                      />
+                    </Field>
+                    <Field label="رقم هاتف المحل">
+                      <Input
+                        dir="ltr"
+                        inputMode="tel"
+                        value={profile.storePhone}
+                        onChange={(e) => setProfile((p) => ({ ...p, storePhone: e.target.value }))}
+                        placeholder="01000000000"
+                        disabled={!isAdmin}
+                      />
+                    </Field>
+                  </div>
+
+                  <Field label="عنوان المتجر">
+                    <Input
+                      value={profile.storeAddress}
+                      onChange={(e) => setProfile((p) => ({ ...p, storeAddress: e.target.value }))}
+                      placeholder="مثال: القاهرة — مدينة نصر"
+                      disabled={!isAdmin}
+                    />
+                  </Field>
+
+                  <Field label="رسالة تذييل الإيصال">
+                    <Textarea
+                      rows={2}
+                      value={profile.receiptFooter}
+                      onChange={(e) => setProfile((p) => ({ ...p, receiptFooter: e.target.value }))}
+                      placeholder="شكراً لزيارتكم…"
+                      disabled={!isAdmin}
+                    />
+                  </Field>
+
+                  {isAdmin && (
+                    <div className="flex items-center justify-between pt-2">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={handleResetProfile}
+                        className="gap-1.5 text-xs"
+                      >
+                        <RotateCcw className="size-3.5" />
+                        <span>استعادة الافتراضي</span>
+                      </Button>
+                      <Button type="submit">حفظ التغييرات</Button>
+                    </div>
+                  )}
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Printer className="size-4 text-muted-foreground" />
+                  معاينة حية للفاتورة المطبوعة (80mm)
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="mx-auto max-w-[310px] rounded-xl border border-dashed border-border bg-white text-black p-3 shadow-xs">
+                  <Receipt
+                    profileOverride={profile}
+                    data={{
+                      invoiceNo: 1042,
+                      createdAt: new Date().toISOString(),
+                      cashierName: staff?.fullName ?? "أحمد محمد",
+                      customerName: "عميل نقدي",
+                      method: "instapay",
+                      lines: [
+                        {
+                          productId: "1",
+                          name: "قهوة تركي سادة 250جم",
+                          unit: "علبة",
+                          price: 120,
+                          quantity: 2,
+                          stock: 10,
+                        },
+                        {
+                          productId: "2",
+                          name: "مياه معدنية كبيرة",
+                          unit: "زجاجة",
+                          price: 15,
+                          quantity: 3,
+                          stock: 50,
+                        },
+                      ],
+                      subtotal: 285,
+                      discount: 15,
+                      total: 270,
+                      paid: 270,
+                      change: 0,
+                    }}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Tab 2: POS Behavior, Print & Tax */}
+        <TabsContent value="pos" className="m-0">
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Percent className="size-5 text-primary" aria-hidden />
+                  حد خصم الكاشير والضريبة
+                </CardTitle>
+                <CardDescription>
+                  أقصى نسبة خصم يطبقها الكاشير على الفاتورة ونسبة الضريبة الافتراضية.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-5">
+                <form
+                  className="flex flex-col gap-3 sm:flex-row sm:items-end"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    saveDiscount.mutate();
+                  }}
+                >
+                  <Field label="حد خصم الكاشير %" className="sm:w-44">
+                    <Input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.5"
+                      value={pct}
+                      onChange={(e) => setPct(e.target.value)}
+                      disabled={!isAdmin}
+                    />
+                  </Field>
+                  {isAdmin && (
+                    <Button type="submit" loading={saveDiscount.isPending}>
+                      حفظ النسبة
+                    </Button>
+                  )}
+                </form>
+
+                <div className="border-t border-border pt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+                  <Field label="نسبة الضريبة الافتراضية %" className="sm:w-44">
+                    <Input
+                      type="number"
+                      min="0"
+                      max="50"
+                      step="0.5"
+                      value={profile.taxPercent}
+                      onChange={(e) =>
+                        setProfile((p) => ({ ...p, taxPercent: Number(e.target.value) || 0 }))
+                      }
+                      disabled={!isAdmin}
+                    />
+                  </Field>
+                  {isAdmin && (
+                    <Button type="button" variant="secondary" onClick={() => handleSaveProfile()}>
+                      حفظ الضريبة
+                    </Button>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Settings2 className="size-5 text-primary" />
+                  تفضيلات نقطة البيع والطباعة
+                </CardTitle>
+                <CardDescription>تحكم في سلوك الكاشير التلقائي أثناء البيع السريع.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-border p-3.5">
+                  <div>
+                    <p className="text-sm font-bold text-foreground">
+                      طباعة الإيصال تلقائياً بعد إتمام البيع
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      فتح نافذة الطباعة فور تأكيد الدفع بدون خطوة إضافية
+                    </p>
+                  </div>
+                  <Switch
+                    checked={Boolean(profile.autoPrintReceipt)}
+                    disabled={!isAdmin}
+                    onCheckedChange={(v) => {
+                      const next = { ...profile, autoPrintReceipt: v };
+                      setProfile(next);
+                      saveStoreProfileSettings(next);
+                      toast.success("تم تحديث إعداد الطباعة التلقائية");
+                    }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border p-3.5">
+                  <div>
+                    <p className="text-sm font-bold text-foreground">
+                      تفعيل صوت تنبيه مسح الباركود
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      إصدار نغمة تأكيد عند إضافة منتج عبر قارئ الباركود
+                    </p>
+                  </div>
+                  <Switch
+                    checked={profile.barcodeSound !== false}
+                    disabled={!isAdmin}
+                    onCheckedChange={(v) => {
+                      const next = { ...profile, barcodeSound: v };
+                      setProfile(next);
+                      saveStoreProfileSettings(next);
+                      toast.success("تم تحديث إعداد صوت الباركود");
+                    }}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Tab 3: Backup & Restore */}
+        <TabsContent value="backup" className="m-0 space-y-6">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <DatabaseBackup className="size-5 text-primary" />
+                النسخ الاحتياطي واستعادة الإعدادات
+              </CardTitle>
+              <CardDescription>
+                احتفظ بنسخة احتياطية من إعدادات المتجر، البانر، مصفوفة الصلاحيات، ودليل الموظفين في
+                ملف JSON.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center gap-3">
+              <Button type="button" onClick={handleExportBackup} className="gap-2">
+                <Download className="size-4" />
+                <span>تصدير نسخة احتياطية (JSON)</span>
+              </Button>
+              {isAdmin && (
+                <label className="cursor-pointer inline-flex items-center gap-2 rounded-lg border border-border bg-secondary px-4 py-2 text-sm font-semibold hover:bg-secondary/80 transition">
+                  <Upload className="size-4" />
+                  <span>استيراد نسخة احتياطية</span>
+                  <input
+                    type="file"
+                    accept="application/json"
+                    className="hidden"
+                    onChange={handleImportBackup}
+                  />
+                </label>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <DatabaseBackup className="size-5 text-emerald-600" />
+                النسخ الاحتياطي التلقائي على القرص (مجلد النسخة الاحتياطية)
+              </CardTitle>
+              <CardDescription>
+                عند العمل على تطبيق Windows، يتم حفظ نسخة كاملة تلقائياً داخل مجلد «النسخة
+                الاحتياطية» عند إغلاق كل وردية وكل 30 دقيقة.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {isDesktopApp() && window.livDesktop ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-subtle/50 p-3 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-bold text-foreground">
+                        مسار مجلد «النسخة الاحتياطية» الحالي:
+                      </p>
+                      <p dir="ltr" className="truncate text-muted-foreground mt-0.5">
+                        {desktopBackupDir || "…"}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          const dir = await window.livDesktop?.chooseBackupDir();
+                          if (dir) {
+                            setDesktopBackupDir(dir);
+                            toast.success("تم تحديث مسار مجلد النسخة الاحتياطية");
+                            const list = await window.livDesktop?.listBackups();
+                            if (list) setDesktopBackups(list);
+                          }
+                        }}
+                      >
+                        تغيير المسار
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={async () => {
+                          const res = await triggerDesktopBackup("manual");
+                          if (res.ok) {
+                            toast.success("تم حفظ نسخة احتياطية جديدة على القرص");
+                            const list = await window.livDesktop?.listBackups();
+                            if (list) setDesktopBackups(list);
+                          } else {
+                            toast.error("تعذر حفظ النسخة الاحتياطية");
+                          }
+                        }}
+                      >
+                        نسخ احتياطي الآن
+                      </Button>
+                    </div>
+                  </div>
+
+                  {desktopBackups.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold text-foreground">
+                        آخر النسخ المحفوظة على القرص ({desktopBackups.length}):
+                      </p>
+                      <div className="max-h-48 overflow-y-auto space-y-1.5">
+                        {desktopBackups.slice(0, 10).map((b) => (
+                          <div
+                            key={b.filePath}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p dir="ltr" className="truncate font-semibold">
+                                {b.fileName}
+                              </p>
+                              <p className="text-[11px] text-muted-foreground">
+                                {b.reason === "shift_close"
+                                  ? "إغلاق وردية"
+                                  : b.reason === "periodic"
+                                    ? "حفظ دوري"
+                                    : "يدوي"}{" "}
+                                · {new Date(b.createdAt).toLocaleString("ar-EG")}
+                              </p>
+                            </div>
+                            {isAdmin && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                onClick={async () => {
+                                  const snap = await window.livDesktop?.restoreBackup(b.filePath);
+                                  if (snap) {
+                                    applyLocalStoreSnapshot(snap);
+                                    void qc.invalidateQueries();
+                                    toast.success("تمت استعادة النسخة الاحتياطية من القرص بنجاح");
+                                  }
+                                }}
+                              >
+                                استعادة
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  هذه الميزة تتفعل تلقائياً عند تثبيت وتشغيل نسخة سطح المكتب على Windows؛ في المتصفح
+                  يمكنك استخدام التصدير اليدوي أعلاه.
+                </p>
+              )}
+            </CardContent>
+          </Card>
+
+          {isAdmin && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <User className="size-5 text-primary" />
+                  إدارة كلمات المرور والحسابات المحلية
+                </CardTitle>
+                <CardDescription>
+                  عدّل كلمة مرور حسابك أو أي حساب مسجل محلياً (مشفرة بالكامل على الجهاز).
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {localAccounts.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">لا توجد حسابات محلية مسجلة بعد.</p>
+                ) : (
+                  localAccounts.map((acc) => (
+                    <div
+                      key={acc.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-foreground">{acc.fullName}</p>
+                        <p dir="ltr" className="text-xs text-muted-foreground">
+                          {acc.email} · {acc.role}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          type="password"
+                          dir="ltr"
+                          className="w-40 h-9 text-end"
+                          placeholder="كلمة مرور جديدة"
+                          value={newPasswords[acc.id] ?? ""}
+                          onChange={(e) =>
+                            setNewPasswords((prev) => ({ ...prev, [acc.id]: e.target.value }))
+                          }
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              await updateLocalAccountPassword(acc.id, newPasswords[acc.id] ?? "");
+                              setNewPasswords((prev) => ({ ...prev, [acc.id]: "" }));
+                              setLocalAccounts(getLocalAccounts());
+                              toast.success(`تم تحديث كلمة مرور "${acc.fullName}" بنجاح`);
+                            } catch (err) {
+                              toast.error(
+                                err instanceof Error ? err.message : "تعذر تحديث كلمة المرور",
+                              );
+                            }
+                          }}
+                        >
+                          تحديث
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
+
+        {/* Tab 4: LIV Lens & AI Settings */}
+        <TabsContent value="lens" className="m-0">
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <ScanSearch className="size-5 text-primary" />
+                  سلوك عدسة LIV الذكية ومستوى التحليل
+                </CardTitle>
+                <CardDescription>
+                  خصص عمق البيانات المعروضة، الخصوصية، والرسوم البيانية عند فحص العناصر بالعدسة.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-foreground">
+                    عمق التحليل (Inspection Depth)
+                  </p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: "quick", label: "سريع (أرقام)" },
+                        { id: "standard", label: "متوسط" },
+                        { id: "deep", label: "تحليلي متقدم" },
+                      ] as Array<{ id: LensInspectionDepth; label: string }>
+                    ).map((opt) => (
+                      <Button
+                        key={opt.id}
+                        type="button"
+                        size="sm"
+                        variant={lensCfg.inspectionDepth === opt.id ? "default" : "outline"}
+                        onClick={() =>
+                          updateLensCfg(
+                            { ...lensCfg, inspectionDepth: opt.id },
+                            "تم تحديث عمق تحليل العدسة",
+                          )
+                        }
+                      >
+                        {opt.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-foreground">لون إطار تحديد العدسة</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: "orange", label: "برتقالي LIV" },
+                        { id: "blue", label: "أزرق" },
+                        { id: "emerald", label: "أخضر" },
+                      ] as Array<{ id: LensHighlightColor; label: string }>
+                    ).map((c) => (
+                      <Button
+                        key={c.id}
+                        type="button"
+                        size="sm"
+                        variant={lensCfg.highlightColor === c.id ? "default" : "outline"}
+                        onClick={() =>
+                          updateLensCfg({ ...lensCfg, highlightColor: c.id }, "تم تحديث لون العدسة")
+                        }
+                      >
+                        {c.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border p-3.5">
+                  <div>
+                    <p className="text-sm font-bold text-foreground">
+                      عرض الرسوم البيانية داخل ردود العدسة
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      تضمين شرائح الخصم وتوزيع القنوات كرسم بياني مصغر
+                    </p>
+                  </div>
+                  <Switch
+                    checked={lensCfg.showChartsInLens}
+                    onCheckedChange={(v) =>
+                      updateLensCfg({ ...lensCfg, showChartsInLens: v }, "تم تحديث عرض الرسوم")
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border p-3.5">
+                  <div>
+                    <p className="text-sm font-bold text-foreground">
+                      وضع الخصوصية (إخفاء التكلفة والهامش)
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      إخفاء سعر التكلفة وهامش الربح في العدسة عند وجود عملاء
+                    </p>
+                  </div>
+                  <Switch
+                    checked={lensCfg.privacyHideCost}
+                    onCheckedChange={(v) =>
+                      updateLensCfg({ ...lensCfg, privacyHideCost: v }, "تم تحديث وضع الخصوصية")
+                    }
+                  />
+                </div>
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="gap-1.5"
+                  onClick={() => {
+                    setLensCfg(resetLensSettings());
+                    toast.success("تمت استعادة إعدادات العدسة الافتراضية");
+                  }}
+                >
+                  <RotateCcw className="size-3.5" />
+                  <span>استعادة الافتراضي</span>
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Settings2 className="size-5 text-primary" />
+                  نطاق العناصر المستهدفة بالعدسة
+                </CardTitle>
+                <CardDescription>
+                  تحكم في أنواع البيانات التي تلتقطها العدسة أثناء التمرير.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="grid gap-2.5 sm:grid-cols-2">
+                {(Object.keys(LENS_ENTITY_LABELS) as AiSemanticType[]).map((key) => (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between rounded-xl border border-border px-3 py-2.5"
+                  >
+                    <span className="text-xs font-bold text-foreground">
+                      {LENS_ENTITY_LABELS[key]}
+                    </span>
+                    <Switch
+                      checked={lensCfg.enabledEntities[key] !== false}
+                      onCheckedChange={(v) =>
+                        updateLensCfg({
+                          ...lensCfg,
+                          enabledEntities: { ...lensCfg.enabledEntities, [key]: v },
+                        })
+                      }
+                    />
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          </div>
+        </TabsContent>
+
+        {/* Tab 5: Embedded Component Library */}
+        <TabsContent value="library" className="m-0">
+          <div className="rounded-2xl border border-border bg-surface overflow-hidden">
+            <Suspense
+              fallback={
+                <div className="p-6">
+                  <Skeleton className="h-64 w-full rounded-xl" />
+                </div>
+              }
+            >
+              <LazyDesignSystemPage />
+            </Suspense>
+          </div>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}

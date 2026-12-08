@@ -1,0 +1,34 @@
+appId: com.livcashier.app
+productName: LIV Cashier
+copyright: Copyright © 2026 LIV Cashier
+directories:
+  output: release
+files:
+  - dist-desktop/**/*
+  - dist-electron/**/*
+  - public/livcashier-icon.png
+  - public/favicon.png
+  - package.json
+  - "!node_modules/**/*"
+extraResources:
+  - from: public/livcashier-icon.png
+    to: livcashier-icon.png
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  icon: public/livcashier-icon.ico
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: LIV Cashier
+  installerIcon: public/livcashier-icon.ico
+  uninstallerIcon: public/livcashier-icon.ico
